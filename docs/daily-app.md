@@ -52,12 +52,13 @@ is being retried, rather than staying at zero seconds.
 | Choice | Foreground app | Audio route |
 |---|---|---|
 | OFF | Any | Standard Android output |
-| ON | Any recognized app except Netflix and Home | VBAN after stable recognition |
-| ON | Netflix / Home / sleeping / unknown app | Standard Android output |
+| ON | Any recognized app except Netflix, Argosy and Home | VBAN after stable recognition |
+| ON | Netflix / Argosy / Home / sleeping / unknown app | Standard Android output |
 
-Netflix is bypassed as soon as the app is foreground, including its menus or
-paused playback. Your ON choice remains saved. ON does not confirm reception:
-there is no receiver discovery or automatic fallback when the receiver goes offline.
+Capture pauses when Netflix or Argosy is detected in the foreground, including in
+their menus or during paused playback. Your ON choice remains saved.
+ON does not confirm reception: there is no receiver discovery or automatic
+fallback when the receiver goes offline.
 Other apps need no individual registration. Their capture compatibility still depends
 on the playback app and device firmware.
 Home is resolved from Android's default launcher when the engine starts; its package

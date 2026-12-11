@@ -4,8 +4,8 @@ Stream Android TV audio directly to an existing VBAN receiver over UDP:
 48 kHz, stereo, 16-bit PCM.
 
 - A separate live status above one large action button (TURN ON, TURN OFF or CANCEL), a remembered choice, and startup after reboot.
-- All recognized foreground apps use VBAN when enabled, except Netflix and Home.
-- Netflix and the system's default Home app keep the standard audio output.
+- When VBAN is enabled, Netflix, Argosy and the system's default Home app keep
+  standard audio output. Other recognized foreground apps use VBAN.
 - Configure the receiver address once in **Settings**. No receiver discovery.
 
 Requires Android 12+ and authorized classic ADB on the device's TCP port `5555`.

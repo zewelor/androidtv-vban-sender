@@ -57,12 +57,12 @@ public final class AppAwareHarness {
             watcher.start();
             if (continuous) {
                 if (marker == null) {
-                    AppAwareController.runContinuously(watcher, capture, () -> !stop.exists(),
+                    AppAwareController.runContinuously(watcher, capture, () -> !stop.exists(), () -> !stop.exists(),
                             state -> System.out.println("ENGINE_STATE " + state));
                 } else {
                     EngineRunGate gate = new EngineRunGate(marker, stop);
                     if (gate.prepare()) {
-                        AppAwareController.runContinuously(watcher, capture, gate::enabled,
+                        AppAwareController.runContinuously(watcher, capture, gate::recheck, gate::enabled,
                                 state -> System.out.println("ENGINE_STATE " + state));
                     }
                 }

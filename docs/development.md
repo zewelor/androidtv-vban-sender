@@ -69,13 +69,26 @@ ADB carries control commands only. No root, receiver-side service, wake lock,
 watchdog, or recording of captured content is required.
 
 A local foreground observer allows capture after one second of stable recognition
-of any foreground package except Netflix (`com.netflix.ninja`) and the default Home.
+of any foreground package except Netflix (`com.netflix.ninja`), Argosy
+(`com.nendo.argosy`) and the default Home.
+On each ON, the observer starts a filtered Android `logcat` reader and polls
+`dumpsys` every 500 ms, or every two seconds in Argosy. Event standby starts
+when a fresh package-change event agrees with `dumpsys`. In Netflix, Argosy,
+Home or sleep, the observer then groups package and screen changes into one
+`dumpsys` check per burst. If a fresh event from that burst still disagrees with
+`dumpsys`, the observer checks once more after 500 ms. Activities within the
+same package leave standby in place. A check once a minute detects missed
+changes. A missed change or reader exit restores polling until the next ON.
+An allowed foreground package is still checked every 500 ms, including during
+the one-second stability interval.
+The observer wakes the controller when capture can start, and the controller
+checks the run and Stop markers every 500 ms in standby.
 At engine startup, `cmd package resolve-activity --components --user current` resolves
 `ACTION_MAIN` + `CATEGORY_HOME` with a two-second timeout. Invalid responses are fatal;
 OFF → ON refreshes the resolved package after a launcher change.
-Netflix, Home, sleeping state, and unknown/stale
-observations prevent capture. Detection can occur after a player creates AudioTrack,
-so seamless app transitions are not guaranteed.
+Sleeping state and unknown or stale observations also prevent capture.
+Detection can occur after a player creates AudioTrack, so seamless app transitions
+are not guaranteed.
 
 The app serializes ON/OFF requests. The shell engine owns the capture lock;
 a per-run marker fences delayed starts after OFF. Atomic status includes run, UID,

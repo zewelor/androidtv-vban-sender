@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -15,6 +16,10 @@ import java.util.concurrent.TimeoutException;
 
 /** Runs on the box, outside the PCM loop; no laptop or receiver supervisor. */
 final class ForegroundWatcher implements AutoCloseable {
+    private static final long POLL_INTERVAL_MS = 500;
+    private static final long ARGOSY_POLL_INTERVAL_MS = 2000;
+    private static final long STANDBY_CHECK_NANOS = TimeUnit.MINUTES.toNanos(1);
+    private static final long EVENT_SETTLE_MS = 100;
     private static final long DUMP_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(2);
     private final ExecutorService dumpReader = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override public Thread newThread(Runnable task) {
@@ -32,6 +37,7 @@ final class ForegroundWatcher implements AutoCloseable {
     }, "foreground-watcher");
     private volatile boolean closed;
     private volatile Exception failure;
+    private IllegalStateException cleanupFailure;
     private volatile Process process;
 
     void start() {
@@ -50,62 +56,147 @@ final class ForegroundWatcher implements AutoCloseable {
         }
     }
 
+    synchronized void awaitCapture(long timeoutNanos) throws InterruptedException {
+        long deadline = System.nanoTime() + timeoutNanos;
+        while (failure == null && !captureAllowed()) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) break;
+            TimeUnit.NANOSECONDS.timedWait(this, remaining);
+        }
+    }
+
+    private synchronized void wakeController() {
+        notifyAll();
+    }
+
     private void watch() {
-        String previous = "not-observed";
         try {
             String home = resolveHome();
             policy = new ForegroundPolicy(home);
             System.out.println("HOME " + home);
-            while (!closed) {
-                Process current = new ProcessBuilder("dumpsys", "-t", "1", "activity", "activities")
-                        .redirectErrorStream(true).start();
-                process = current;
-                String dump;
-                try {
-                    dump = readDump(current);
-                    int code = current.exitValue();
-                    if (dump.contains("DUMP TIMEOUT") && !dump.contains("Permission Denial")) {
-                        // Release capture immediately; a busy activity service can recover.
-                        policy.observe(null, System.nanoTime());
-                        if (!"timeout".equals(previous)) {
-                            System.err.println("DETECTION_WAIT: dumpsys timed out; retrying");
-                            previous = "timeout";
-                        }
-                        Thread.sleep(250);
-                        continue;
-                    }
-                    if (code != 0 || dump.contains("Permission Denial")
-                            || dump.contains("Can't find service")) {
-                        throw new IOException("Invalid foreground dump (exit " + code + "): " + dump);
-                    }
-                } finally {
+            ForegroundEvents events = startEvents();
+            try {
+                watchForeground(events);
+            } finally {
+                if (events != null) {
                     try {
-                        if (current.isAlive()
-                                && !current.destroyForcibly().waitFor(1, TimeUnit.SECONDS)) {
-                            throw new IOException("Foreground dump process did not stop");
-                        }
-                    } finally {
-                        process = null;
+                        events.close();
+                    } catch (IllegalStateException error) {
+                        cleanupFailure = error;
+                        throw error;
                     }
                 }
-                String application = ForegroundPolicy.parse(dump);
-                long now = System.nanoTime();
-                policy.observe(application, now);
-                String display = application == null ? "unknown" : application;
-                if (!display.equals(previous)) {
-                    System.out.println("FOREGROUND " + display + " monotonic_ns=" + now);
-                    previous = display;
-                }
-                Thread.sleep(250);
             }
         } catch (Exception error) {
             if (!closed) {
                 failure = error;
                 if (policy != null) policy.observe(null, System.nanoTime());
+                wakeController();
                 System.err.println("DETECTION_ERROR: " + error);
             }
         } finally {
             dumpReader.shutdownNow();
+        }
+    }
+
+    private ForegroundEvents startEvents() {
+        try {
+            return new ForegroundEvents();
+        } catch (IOException unavailable) {
+            System.out.println("FOREGROUND_MODE polling reason=" + unavailable);
+            return null;
+        }
+    }
+
+    private void watchForeground(ForegroundEvents source) throws Exception {
+        ForegroundEvents events = source;
+        boolean verified = false;
+        boolean standbyCheck = false;
+        boolean eventCheck = false;
+        String previous = "not-observed";
+        String lastApplication = null;
+        boolean lastSleeping = false;
+        long lastQueryStarted = 0;
+        while (!closed) {
+            long queryStarted = ForegroundEvents.wallTimeMicros();
+            String dump = query();
+            boolean sleeping = dump != null && ForegroundPolicy.isSleeping(dump);
+            String application = dump == null || sleeping ? null : ForegroundPolicy.parseResumed(dump);
+            long now = System.nanoTime();
+            policy.observe(application, now);
+            if (captureAllowed()) wakeController();
+
+            String display = dump == null ? "timeout" : application == null ? "unknown" : application;
+            if (!display.equals(previous)) {
+                if (dump == null) {
+                    System.err.println("DETECTION_WAIT: dumpsys timed out; retrying");
+                } else {
+                    System.out.println("FOREGROUND " + display + " monotonic_ns=" + now);
+                }
+                previous = display;
+            }
+            boolean changed = sleeping != lastSleeping || !Objects.equals(application, lastApplication);
+            if (events != null) {
+                if (!events.isRunning() || (standbyCheck && changed)) {
+                    System.out.println("FOREGROUND_MODE polling reason="
+                            + (events.isRunning() ? "missed_change" : "reader_exit"));
+                    events.close();
+                    events = null;
+                    verified = false;
+                } else if (!verified && lastApplication != null && application != null && changed
+                        && events.confirms(application, lastQueryStarted)) {
+                    verified = true;
+                    System.out.println("FOREGROUND_MODE events");
+                }
+            }
+            boolean retryEvent = verified && eventCheck
+                    && events.hasChange(application, sleeping, lastQueryStarted);
+            lastApplication = application;
+            lastSleeping = sleeping;
+            lastQueryStarted = queryStarted;
+            standbyCheck = false;
+            if (retryEvent) {
+                // dumpsys can still show an earlier state after the latest event arrives.
+                eventCheck = false;
+                Thread.sleep(POLL_INTERVAL_MS);
+            } else if (verified && (sleeping || policy.excludes(application))) {
+                eventCheck = events.awaitChange(application, sleeping, queryStarted, STANDBY_CHECK_NANOS);
+                if (eventCheck) {
+                    Thread.sleep(EVENT_SETTLE_MS);
+                } else {
+                    standbyCheck = true;
+                }
+            } else {
+                eventCheck = false;
+                Thread.sleep(ForegroundPolicy.ARGOSY_PACKAGE.equals(application)
+                        ? ARGOSY_POLL_INTERVAL_MS : POLL_INTERVAL_MS);
+            }
+        }
+    }
+
+    private String query() throws Exception {
+        Process current = new ProcessBuilder("dumpsys", "-t", "1", "activity", "activities")
+                .redirectErrorStream(true).start();
+        process = current;
+        try {
+            String dump = readDump(current);
+            int code = current.exitValue();
+            if (dump.contains("DUMP TIMEOUT") && !dump.contains("Permission Denial")) {
+                // Release capture immediately; a busy activity service can recover.
+                return null;
+            }
+            if (code != 0 || dump.contains("Permission Denial") || dump.contains("Can't find service")) {
+                throw new IOException("Invalid foreground dump (exit " + code + "): " + dump);
+            }
+            return dump;
+        } finally {
+            try {
+                if (current.isAlive() && !current.destroyForcibly().waitFor(1, TimeUnit.SECONDS)) {
+                    throw new IOException("Foreground dump process did not stop");
+                }
+            } finally {
+                process = null;
+            }
         }
     }
 
@@ -185,5 +276,6 @@ final class ForegroundWatcher implements AutoCloseable {
         if (thread.isAlive()) {
             throw new IllegalStateException("Foreground watcher did not stop");
         }
+        if (cleanupFailure != null) throw cleanupFailure;
     }
 }

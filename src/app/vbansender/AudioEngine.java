@@ -99,6 +99,11 @@ public final class AudioEngine {
             }, new BooleanSupplier() {
                 @Override
                 public boolean getAsBoolean() {
+                    return gate.recheck() && (!measuring || System.nanoTime() < deadline);
+                }
+            }, new BooleanSupplier() {
+                @Override
+                public boolean getAsBoolean() {
                     return gate.enabled() && (!measuring || System.nanoTime() < deadline);
                 }
             }, new AppAwareController.Status() {

@@ -16,12 +16,13 @@ final class AppAwareController {
 
     static void run(ForegroundWatcher watcher, Capture capture, BooleanSupplier enabled,
             long deadline) throws Exception {
-        runContinuously(watcher, capture, new BooleanSupplier() {
+        BooleanSupplier active = new BooleanSupplier() {
             @Override
             public boolean getAsBoolean() {
                 return enabled.getAsBoolean() && System.nanoTime() < deadline;
             }
-        }, new Status() {
+        };
+        runContinuously(watcher, capture, active, active, new Status() {
             @Override
             public void update(String state) {
                 // Finite developer probes report through the capture backend.
@@ -30,11 +31,11 @@ final class AppAwareController {
     }
 
     static void runContinuously(ForegroundWatcher watcher, Capture capture,
-            BooleanSupplier enabled, Status status) throws Exception {
+            BooleanSupplier enabled, BooleanSupplier captureEnabled, Status status) throws Exception {
         BooleanSupplier keepRunning = new BooleanSupplier() {
             @Override
             public boolean getAsBoolean() {
-                return enabled.getAsBoolean() && watcher.captureAllowed();
+                return captureEnabled.getAsBoolean() && watcher.captureAllowed();
             }
         };
         String state = null;
@@ -72,7 +73,7 @@ final class AppAwareController {
                     status.update("IDLE");
                     state = "IDLE";
                 }
-                Thread.sleep(20);
+                watcher.awaitCapture(EngineRunGate.CHECK_INTERVAL_NANOS);
             }
             if (state != null) {
                 status.heartbeat(state);

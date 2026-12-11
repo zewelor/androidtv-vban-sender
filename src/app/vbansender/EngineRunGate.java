@@ -4,7 +4,7 @@ import java.io.File;
 
 /** Per-run marker fences delayed launches; an emergency Stop always cancels the run. */
 final class EngineRunGate {
-    private static final long CHECK_INTERVAL_NANOS = 500000000L;
+    static final long CHECK_INTERVAL_NANOS = 500000000L;
     private final File runMarker;
     private final File stopMarker;
     private boolean checked;
@@ -23,14 +23,15 @@ final class EngineRunGate {
 
     boolean enabled() {
         if (canceled) return false;
-        long now = System.nanoTime();
-        if (!checked || now - checkedAt >= CHECK_INTERVAL_NANOS) {
-            checked = true;
-            checkedAt = now;
-            // One audio-loop owner polls the filesystem; an observed Stop is final
-            // for this run even if its marker is subsequently recreated.
-            canceled = !runMarker.isFile() || stopMarker.exists();
-        }
+        if (checked && System.nanoTime() - checkedAt < CHECK_INTERVAL_NANOS) return true;
+        return recheck();
+    }
+
+    boolean recheck() {
+        checked = true;
+        checkedAt = System.nanoTime();
+        // An observed Stop is final even if its marker is subsequently recreated.
+        canceled = canceled || !runMarker.isFile() || stopMarker.exists();
         return !canceled;
     }
 

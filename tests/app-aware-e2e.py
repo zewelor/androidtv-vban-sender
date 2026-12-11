@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import queue
+import signal
 import socket
 import struct
 import subprocess
@@ -20,6 +21,7 @@ YOUTUBE = "org.smarttube.stable"
 PRIME = "com.amazon.amazonvideo.livingroom"
 WHOLPHIN = "com.github.damontecres.wholphin"
 NETFLIX = "com.netflix.ninja"
+ARGOSY = "com.nendo.argosy"
 HOME = "com.example.home"
 
 
@@ -28,7 +30,8 @@ def dump(package):
 
 
 class Trial:
-    def __init__(self, name, initial, seconds=15, continuous=False, marker=True, home=HOME):
+    def __init__(self, name, initial, seconds=15, continuous=False, marker=True, home=HOME,
+                 events=False):
         self.directory = OUTPUT / name
         self.directory.mkdir(parents=True, exist_ok=True)
         self.foreground = self.directory / "foreground.txt"
@@ -43,6 +46,16 @@ class Trial:
         self.foreground.write_text(initial)
         self.capture_fault = self.directory / "capture.txt"
         self.capture_fault.write_text("OK")
+        self.dump_count = self.directory / "dump-count"
+        self.dump_count.write_text("")
+        self.logcat_pid = self.directory / "logcat-pid"
+        self.logcat_pid.unlink(missing_ok=True)
+        self.event_pipe = self.directory / "logcat-events"
+        self.event_pipe.unlink(missing_ok=True)
+        self.event_fd = None
+        if events:
+            os.mkfifo(self.event_pipe)
+            self.event_fd = os.open(self.event_pipe, os.O_RDWR | os.O_NONBLOCK)
         self.receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.receiver.bind(("127.0.0.1", 0))
         self.receiver.settimeout(.02)
@@ -87,6 +100,16 @@ class Trial:
         temporary.replace(self.foreground)
         return time.monotonic()
 
+    def log_event(self, message, epoch=None):
+        at = time.time() if epoch is None else epoch
+        os.write(self.event_fd, f"{at:.6f}  497  653 I {message}\n".encode())
+
+    def resume_event(self, package, activity=".MainActivity", epoch=None):
+        self.log_event(f"wm_set_resumed_activity: [0,{package}/{activity},resumeTopActivity]", epoch)
+
+    def polls(self):
+        return len(self.dump_count.read_text())
+
     def wait(self, prefix, after=0, timeout=3):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
@@ -112,6 +135,8 @@ class Trial:
         return report
 
     def close(self):
+        if self.event_fd is not None:
+            os.close(self.event_fd)
         if self.process.poll() is None:
             self.process.kill()
             self.process.wait()
@@ -139,9 +164,12 @@ def transitions():
         before = trial.packets
         trial.pump(.15)
         assert trial.packets > before, "Wholphin must send audio after stable recognition"
-        changed = trial.change(dump(NETFLIX))
+        argosy_polls = trial.directory / "argosy-polls"
+        argosy_polls.unlink(missing_ok=True)
+        changed = trial.change(dump(ARGOSY))
         trial.wait("SESSION_RELEASED", changed)
-        trial.quiet()
+        trial.quiet(1.3)
+        assert argosy_polls.read_text() == "x", "repeated foreground queries while Argosy was idle"
         changed = trial.change(dump(PRIME))
         trial.wait("SESSION_STARTED", changed)
         changed = trial.change(dump(PRIME) + dump(NETFLIX))
@@ -168,6 +196,128 @@ def transitions():
         assert not any(e["event"] == "SESSION_STARTED" and e["time"] > stopped
                        for e in trial.events), "capture restarted after manual Stop"
         return report
+    finally:
+        trial.close()
+
+
+def event_standby():
+    trial = Trial("event-standby", dump(ARGOSY), continuous=True, events=True)
+    try:
+        trial.wait("FOREGROUND " + ARGOSY)
+        # A buffered entry and a new activity in the same package cannot qualify the reader.
+        trial.resume_event(YOUTUBE, epoch=time.time() - 10)
+        trial.resume_event(ARGOSY, ".Emulator")
+        changed = trial.change(dump(YOUTUBE))
+        trial.wait("SESSION_STARTED", changed, timeout=4)
+        assert not any(e["event"] == "FOREGROUND_MODE events" for e in trial.events)
+        trial.change(dump(NETFLIX))
+        trial.resume_event(NETFLIX)
+        trial.wait("SESSION_RELEASED", changed)
+        trial.wait("FOREGROUND_MODE events", changed)
+
+        polls = trial.polls()
+        trial.change(dump(ARGOSY))
+        trial.resume_event(ARGOSY)
+        trial.resume_event(ARGOSY, ".Emulator")
+        trial.wait("FOREGROUND " + ARGOSY, changed)
+        assert trial.polls() == polls + 1, "the burst should produce one foreground query"
+        polls += 1
+        trial.resume_event(YOUTUBE, epoch=time.time() - 10)
+        trial.resume_event(ARGOSY, ".ArgosyActivity")
+        trial.resume_event(ARGOSY, ".Emulator")
+        trial.quiet(2.2)
+        assert trial.polls() == polls, "an old entry or a same-package activity woke standby"
+
+        trial.resume_event(YOUTUBE, epoch=time.time() - 5)
+        trial.pump(.25)
+        assert trial.polls() == polls, "an old resume woke standby"
+        timestamp = time.time()
+        changed = time.monotonic()
+        trial.resume_event(YOUTUBE, epoch=timestamp)
+        trial.resume_event(YOUTUBE, epoch=timestamp)
+        until = time.monotonic() + 1
+        while trial.polls() == polls and time.monotonic() < until:
+            trial.pump(.03)
+        assert trial.polls() == polls + 1, "the fresh event should trigger a query"
+        # ActivityManager can emit the wake before dumpsys reports the new foreground.
+        trial.change(dump(YOUTUBE))
+        resumed = trial.wait("SESSION_STARTED", changed, timeout=2.5)
+        observed = next(e["time"] for e in trial.events if e["time"] >= changed
+                        and e["event"].startswith("FOREGROUND " + YOUTUBE))
+        assert resumed - observed >= .95, "capture skipped the stability interval"
+
+        changed = trial.change(dump(HOME))
+        trial.resume_event(HOME)
+        trial.wait("SESSION_RELEASED", changed)
+        trial.change(dump(HOME) + "mSleeping=true\n")
+        trial.log_event("screen_toggled: 0")
+        trial.wait("FOREGROUND unknown", changed)
+        awake = trial.change(dump(HOME))
+        trial.log_event("screen_toggled: 1")
+        trial.wait("FOREGROUND " + HOME, awake, timeout=2)
+        trial.quiet(.15)
+        stopped = time.monotonic()
+        trial.marker.unlink()
+        assert trial.wait("CONTROLLER_STOPPED", stopped, timeout=1) - stopped < .75
+        report = trial.finish()
+        try:
+            os.kill(int(trial.logcat_pid.read_text()), 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError("logcat survived OFF")
+        return report
+    finally:
+        trial.close()
+
+
+def event_burst_with_intermediate_package():
+    trial = Trial("event-burst-intermediate-package", dump(YOUTUBE), continuous=True, events=True)
+    try:
+        trial.wait("FOREGROUND " + YOUTUBE)
+        changed = trial.change(dump(ARGOSY))
+        trial.resume_event(ARGOSY)
+        trial.wait("FOREGROUND_MODE events", changed)
+
+        # Both resume events arrive before dumpsys catches up with the second one.
+        changed = trial.change(dump(HOME))
+        trial.resume_event(HOME)
+        trial.resume_event(YOUTUBE)
+        trial.wait("FOREGROUND " + HOME, changed)
+        trial.change(dump(YOUTUBE))
+        trial.wait("SESSION_STARTED", changed, timeout=2.5)
+        assert not any(e["event"].startswith("FOREGROUND_MODE polling") for e in trial.events)
+        trial.marker.unlink()
+        return trial.finish()
+    finally:
+        trial.close()
+
+
+def event_fallback(missed):
+    trial = Trial("events-missed" if missed else "events-reader-exited", dump(YOUTUBE),
+                  continuous=True, events=True)
+    try:
+        trial.wait("FOREGROUND " + YOUTUBE)
+        changed = trial.change(dump(ARGOSY))
+        trial.resume_event(ARGOSY)
+        trial.wait("FOREGROUND_MODE events", changed)
+        trial.wait("FOREGROUND " + ARGOSY, changed)
+        polls = trial.polls()
+        changed = trial.change(dump(YOUTUBE))
+        if missed:
+            trial.quiet(2.2)
+            assert trial.polls() == polls, "standby still polls on the Argosy interval"
+        else:
+            os.kill(int(trial.logcat_pid.read_text()), signal.SIGTERM)
+        trial.wait("FOREGROUND_MODE polling", changed, timeout=62 if missed else 1)
+        trial.wait("SESSION_STARTED", changed, timeout=3)
+        trial.change(dump(ARGOSY))
+        # Avoid writing to the pipe: fallback must work after the reader has stopped.
+        trial.wait("SESSION_RELEASED", changed)
+        trial.quiet(2.2)
+        assert trial.polls() >= polls + 4, "polling did not continue after fallback"
+        trial.marker.unlink()
+        return trial.finish()
     finally:
         trial.close()
 
@@ -426,6 +576,11 @@ def main():
     fake.write_text("""#!/usr/bin/env python3
 import os,pathlib,sys,time
 text=pathlib.Path(os.environ['VBAN_SENDER_TEST_FOREGROUND']).read_text()
+with pathlib.Path(os.environ['VBAN_SENDER_TEST_FOREGROUND']).with_name('dump-count').open('a') as polls:
+    polls.write('x')
+if ' u0 com.nendo.argosy/' in text:
+    with pathlib.Path(os.environ['VBAN_SENDER_TEST_FOREGROUND']).with_name('argosy-polls').open('a') as polls:
+        polls.write('x')
 if text=='ERROR':
     print('Permission Denial: fixture detector failure',file=sys.stderr)
     sys.exit(7)
@@ -448,6 +603,15 @@ if text=='STALL':
 print(text)
 """)
     fake.chmod(0o700)
+    logcat = directory / "logcat"
+    logcat.write_text("""#!/bin/sh
+set -eu
+dir=${VBAN_SENDER_TEST_FOREGROUND%/*}
+test -p "$dir/logcat-events"
+printf '%s\n' "$$" > "$dir/logcat-pid"
+exec cat "$dir/logcat-events"
+""")
+    logcat.chmod(0o700)
     command = directory / "cmd"
     command.write_text("""#!/usr/bin/env python3
 import os,sys,time
@@ -469,7 +633,11 @@ print(home if home=='No activity found' else home+'/.MainActivity')
                             capture_output=True, text=True, timeout=30)
     assert status.returncode == 0 and "STATUS_CHECK_PASS" in status.stdout, \
         (status.stdout, status.stderr)
-    scenarios = {"transitions": transitions, "resolved_home": resolved_home,
+    scenarios = {"transitions": transitions, "event_standby": event_standby,
+                 "event_burst_with_intermediate_package": event_burst_with_intermediate_package,
+                 "events_reader_exited": lambda: event_fallback(missed=False),
+                 "events_missed": lambda: event_fallback(missed=True),
+                 "resolved_home": resolved_home,
                  "home_invalid": lambda: home_failure("No activity found"),
                  "home_error": lambda: home_failure("ERROR"),
                  "home_timeout": lambda: home_failure("STALL"),
